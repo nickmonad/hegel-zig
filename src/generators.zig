@@ -18,6 +18,7 @@ pub fn Int(comptime T: type, opts: IntOptions(T)) type {
         generated: T = undefined,
         opts: IntOptions(T) = opts,
 
+        // TODO: remove these Result structs
         pub const Result = struct {
             result: T,
         };
@@ -35,6 +36,7 @@ pub fn Int(comptime T: type, opts: IntOptions(T)) type {
             };
         }
 
+        // TODO: remove these read functions
         pub fn read(packet: Packet, alloc: std.mem.Allocator, _: *Client) !?T {
             var result: Result = undefined;
             if (try cbor.match(packet.payload, cbor.extractAlloc(&result, alloc))) {

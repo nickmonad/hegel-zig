@@ -84,12 +84,19 @@ pub fn main(init: std.process.Init) !void {
         const send: std.Io.File.Writer = .init(to_child.send, init.io, &wb);
 
         const Echo = struct {
-            fn loop(recv_: std.Io.File.Reader, send_: std.Io.File.Writer) error{ WriteFailed, ReadFailed }!void {
+            const Error = error{ WriteFailed, ReadFailed, Canceled };
+
+            fn loop(io: std.Io, recv_: std.Io.File.Reader, send_: std.Io.File.Writer) Error!void {
                 const messages: []const []const u8 = &.{
                     "hello",
                     "world",
-                    // "exit!",
-                    "panic",
+                    "test!",
+                    "hello",
+                    "world",
+                    "test!",
+                    //
+                    "exit!",
+                    // "panic",
                 };
 
                 var reader = recv_;
@@ -102,11 +109,13 @@ pub fn main(init: std.process.Init) !void {
 
                     _ = try reader.interface.readSliceShort(&response);
                     std.debug.print("msg = {s}, response = {s}\n", .{ msg, response });
+
+                    try io.sleep(.fromSeconds(1), .real);
                 }
             }
         };
 
-        var echo: std.Io.Future(error{ WriteFailed, ReadFailed }!void) = init.io.concurrent(Echo.loop, .{ recv, send }) catch unreachable;
+        var echo: std.Io.Future(Echo.Error!void) = try init.io.concurrent(Echo.loop, .{ init.io, recv, send });
 
         // wait on child PID
         std.debug.print("in parent, waiting on child PID...\n", .{});

@@ -1,9 +1,12 @@
+// TODO: const Client = @This();
+// (make a flat module with nested types, Client.TestStatus, etc)
+
 const std = @import("std");
 const assert = std.debug.assert;
+const cbor = @import("cbor");
 
 const hegel = @import("hegel.zig");
 const Packet = @import("packet.zig");
-const TestRun = hegel.TestRun;
 
 const STREAM_CONTROL: u32 = 0;
 
@@ -107,6 +110,22 @@ pub const Client = struct {
         return copied.write(&self.connection.writer.interface);
     }
 
+    pub fn send_raw(self: *Self, stream_id: u32, payload: []const u8) !void {
+        const entry = try self.streams.getOrPutValue(stream_id, .{ .id = stream_id });
+        var stream: *Stream = entry.value_ptr;
+
+        const message_id = stream.next_message_id;
+        stream.next_message_id += 1;
+
+        const packet: Packet = .{
+            .stream_id = stream_id,
+            .message_id = message_id,
+            .payload = payload,
+        };
+
+        return packet.write(&self.connection.writer.interface);
+    }
+
     pub fn reply(self: *Self, p: Packet) !void {
         assert(p.message_id.? >= 0);
         return p.write(&self.connection.writer.interface);
@@ -177,6 +196,42 @@ pub const Client = struct {
         }
     }
 
+    pub fn recv_raw(self: *Self, stream_id: u32) ![]const u8 {
+        // Check if there's already a packet on the stream's queue.
+        const entry = try self.streams.getOrPutValue(stream_id, .{ .id = stream_id });
+        var stream: *Stream = entry.value_ptr;
+
+        if (stream.queue.first) |node| {
+            const ready: *QueueItem = @fieldParentPtr("node", node);
+            stream.queue.remove(node);
+
+            return ready.packet.payload;
+        }
+
+        // No packet available, cooperatively wait for the next one.
+        while (true) {
+            const packet: Packet = try .read(
+                &self.connection.reader.interface,
+                self.arena,
+            );
+
+            // Only check for packets on the given stream ID.
+            // Packets arriving on a different stream should be saved for later processing.
+            if (packet.stream_id == stream_id) {
+                return packet.payload;
+            }
+
+            // Queue the non-matching packet and wait for another.
+            var item: *QueueItem = try self.arena.create(QueueItem);
+            item.* = .{
+                .node = .{},
+                .packet = packet,
+            };
+
+            stream.queue.append(&item.node);
+        }
+    }
+
     pub fn testRun(self: *Self, opts: TestRun.Options) !TestRun {
         const stream_test = s: {
             const id = self.next_stream_id;
@@ -198,7 +253,6 @@ pub const Client = struct {
         );
 
         try self.send(run_test);
-        // TODO: do we actually care about waiting on the run_test_reply?
 
         return .{
             .client = self,
@@ -217,6 +271,165 @@ pub const Client = struct {
 
         try self.send(stream_close);
     }
+};
+
+pub const TestRun = struct {
+    client: *Client,
+
+    stream_id: u32,
+    options: Options,
+
+    pub const Options = struct {
+        test_cases: u32,
+        seed: ?[]const u8 = null,
+        report_multiple_failures: bool = false,
+    };
+
+    const Reply = struct {
+        result: bool,
+    };
+
+    const Event = union(enum) {
+        case: TestCase,
+        done: TestDone,
+
+        fn read(
+            packet: Packet,
+            arena: std.mem.Allocator,
+            client: *Client,
+        ) !?Event {
+            var test_case: TestCase.Event = undefined;
+            if (try cbor.match(packet.payload, cbor.extractAlloc(&test_case, arena))) {
+                // Prepare and send test_case_reply!
+                // NOTE(nickmonad): hegel-rust mentions this as critical step to "prevent deadlock".
+                // It's not clear to me if this is a deadlock in hegel-rust, or the hegel-core server.
+                const test_case_reply: Packet = try .encode(
+                    arena,
+                    .{
+                        .stream_id = packet.stream_id,
+                        .message_id = packet.message_id,
+                        .is_reply = true,
+                    },
+                    .{ .result = null },
+                );
+
+                try client.send(test_case_reply);
+
+                return .{
+                    .case = .{
+                        .client = client,
+                        .stream_id = test_case.stream_id,
+                        .is_final = test_case.is_final,
+                        .arena = arena,
+                    },
+                };
+            }
+
+            var test_done: TestDone.Event = undefined;
+            if (try cbor.match(packet.payload, cbor.extractAlloc(&test_done, arena))) {
+                const test_done_reply: Packet = try .encode(
+                    arena,
+                    .{
+                        .stream_id = packet.stream_id,
+                        .message_id = packet.message_id,
+                        .is_reply = true,
+                    },
+                    .{
+                        .result = true,
+                    },
+                );
+
+                try client.send(test_done_reply);
+
+                return .{
+                    .done = test_done.results,
+                };
+            }
+
+            return null;
+        }
+    };
+
+    pub fn event(self: TestRun) !Event {
+        return self.client.receive(self.stream_id, Event, Event.read);
+    }
+
+    /// Receive an event from the run's stream.
+    /// Asserts the returned event is a test_case. Anything else would be a protocol error from the server.
+    pub fn replay(self: TestRun) !TestCase {
+        const evt = try self.event();
+        return evt.case;
+    }
+};
+
+pub const TestCase = struct {
+    client: *Client,
+    stream_id: u32,
+    is_final: bool,
+
+    @"error": ?anyerror = null,
+    error_origin: ?std.builtin.SourceLocation = null,
+
+    arena: std.mem.Allocator,
+
+    const Event = struct {
+        event: []const u8,
+        stream_id: u32,
+        is_final: bool,
+    };
+
+    pub fn complete(self: TestCase, status: TestStatus) !void {
+        const mark_complete: Packet = try .encode(
+            self.client.arena,
+            .{ .stream_id = self.stream_id },
+            .{
+                .command = "mark_complete",
+                .status = switch (status) {
+                    .valid => "VALID",
+                    .invalid => "INVALID",
+                    .interesting => "INTERESTING",
+                },
+                .origin = switch (status) {
+                    .interesting => "todo",
+                    else => null,
+                },
+            },
+        );
+
+        try self.client.send(mark_complete);
+
+        // TODO(nickmonad): wait for mark_complete_reply?
+        // Currently, for some our a test cases, we're not getting a mark_complete_reply
+        // in a format documented in the protocol reference.
+        // Instead of { 'result': null }, we get { 'error': 'N', 'type': 'StopTest' }.
+        // Apparently, we can ignore these for now, but more investigation is needed!
+    }
+};
+
+pub const TestStatus = enum {
+    /// Test case passed.
+    valid,
+
+    /// Test case rejected, for example via assume(false)
+    invalid,
+
+    /// Test case failed.
+    interesting,
+};
+
+pub const TestDone = struct {
+    passed: bool,
+    test_cases: u32,
+    valid_test_cases: u32,
+    invalid_test_cases: u32,
+    interesting_test_cases: u32,
+    seed: []const u8,
+    failure_blobs: []const []const u8,
+
+    const Event = struct {
+        event: []const u8,
+        results: TestDone,
+    };
 };
 
 const Connection = struct {

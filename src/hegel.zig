@@ -2,10 +2,16 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const cbor = @import("cbor");
-const Client = @import("client.zig").Client;
-const Packet = @import("packet.zig");
 
 const generators = @import("generators.zig");
+const process = @import("process.zig");
+
+const Client = @import("client.zig").Client;
+const TestDone = @import("client.zig").TestDone;
+const Packet = @import("packet.zig");
+
+// Re-exports.
+pub const TestCase = process.TestCase;
 pub const Int = generators.Int;
 pub const List = generators.List;
 
@@ -25,6 +31,7 @@ pub fn Test(opts: TestOptions, comptime func: fn (*TestCase) anyerror!void) !voi
 
     if (opts.skip) return;
 
+    var io = Session.io.?;
     var client = Session.client.?;
     try client.log("--- starting test run ({s}) with {d} cases ---\n", .{
         if (opts.name) |name| name else "no_name",
@@ -38,15 +45,9 @@ pub fn Test(opts: TestOptions, comptime func: fn (*TestCase) anyerror!void) !voi
         switch (try run.event()) {
             .case => |case| {
                 var tc = case;
+                const status = process.run(func, io.io(), client, tc.stream_id);
 
-                if (func(&tc)) {
-                    try tc.complete(.valid);
-                } else |err| {
-                    if (err != error.StopTest) {
-                        try tc.complete(.interesting);
-                    }
-                }
-
+                try tc.complete(status);
                 try client.streamClose(tc.stream_id);
             },
             .done => |done| {
@@ -67,29 +68,24 @@ pub fn Test(opts: TestOptions, comptime func: fn (*TestCase) anyerror!void) !voi
     });
 
     // Run each final replay of interesting test cases.
-    var last_error: ?anyerror = null;
+    var err: ?anyerror = null;
     for (0..(results.?.interesting_test_cases)) |_| {
         var tc = try run.replay();
         try client.log("\nfailing test case!\n", .{});
 
-        if (func(&tc)) {
+        const status = process.run(func, io.io(), client, tc.stream_id);
+        if (status != .interesting) {
             @panic("previously failing test is now passing");
-        } else |err| {
-            try tc.complete(.interesting);
-            try client.log("{s}:{d}:{s}\n", .{
-                tc.error_origin.?.file,
-                tc.error_origin.?.line,
-                @errorName(tc.@"error".?),
-            });
-
-            last_error = err;
         }
+
+        try tc.complete(.interesting);
+        err = error.TestFailed;
 
         try client.streamClose(tc.stream_id);
     }
 
     try client.log("--- end test run ---\n", .{});
-    if (last_error) |err| return err;
+    if (err) |e| return e;
 }
 
 const Session = struct {
@@ -146,243 +142,6 @@ const Session = struct {
     }
 };
 
-pub const TestRun = struct {
-    client: *Client,
-
-    stream_id: u32,
-    options: Options,
-
-    pub const Options = struct {
-        test_cases: u32,
-        seed: ?[]const u8 = null,
-        report_multiple_failures: bool = false,
-    };
-
-    const Reply = struct {
-        result: bool,
-    };
-
-    const Event = union(enum) {
-        case: TestCase,
-        done: TestDone,
-
-        fn read(
-            packet: Packet,
-            arena: std.mem.Allocator,
-            client: *Client,
-        ) !?Event {
-            var test_case: TestCase.Event = undefined;
-            if (try cbor.match(packet.payload, cbor.extractAlloc(&test_case, arena))) {
-                // Prepare and send test_case_reply!
-                // NOTE(nickmonad): hegel-rust mentions this as critical step to "prevent deadlock".
-                // It's not clear to me if this is a deadlock in hegel-rust, or the hegel-core server.
-                const test_case_reply: Packet = try .encode(
-                    arena,
-                    .{
-                        .stream_id = packet.stream_id,
-                        .message_id = packet.message_id,
-                        .is_reply = true,
-                    },
-                    .{
-                        .result = null,
-                    },
-                );
-
-                try client.send(test_case_reply);
-
-                return .{
-                    .case = .{
-                        .client = client,
-                        .stream_id = test_case.stream_id,
-                        .is_final = test_case.is_final,
-                        .arena = arena,
-                    },
-                };
-            }
-
-            var test_done: TestDone.Event = undefined;
-            if (try cbor.match(packet.payload, cbor.extractAlloc(&test_done, arena))) {
-                const test_done_reply: Packet = try .encode(
-                    arena,
-                    .{
-                        .stream_id = packet.stream_id,
-                        .message_id = packet.message_id,
-                        .is_reply = true,
-                    },
-                    .{
-                        .result = true,
-                    },
-                );
-
-                try client.send(test_done_reply);
-
-                return .{
-                    .done = test_done.results,
-                };
-            }
-
-            return null;
-        }
-    };
-
-    pub fn event(self: TestRun) !Event {
-        return self.client.receive(self.stream_id, Event, Event.read);
-    }
-
-    /// Receive an event from the run's stream.
-    /// Asserts the returned event is a test_case. Anything else would be a protocol error from the server.
-    pub fn replay(self: TestRun) !TestCase {
-        const evt = try self.event();
-        return evt.case;
-    }
-};
-
-pub const TestCase = struct {
-    client: *Client,
-    stream_id: u32,
-    is_final: bool,
-
-    @"error": ?anyerror = null,
-    error_origin: ?std.builtin.SourceLocation = null,
-
-    arena: std.mem.Allocator,
-
-    const Event = struct {
-        event: []const u8,
-        stream_id: u32,
-        is_final: bool,
-    };
-
-    pub const Status = enum {
-        valid,
-        invalid,
-        interesting,
-    };
-
-    pub fn draw(self: TestCase, comptime G: type) !@FieldType(G, "generated") {
-        const R: type = @FieldType(G, "generated");
-        const generator: G = .{};
-
-        const generate: Packet = try .encode(
-            self.client.arena,
-            .{ .stream_id = self.stream_id },
-            .{
-                .command = "generate",
-                .schema = generator.schema(),
-            },
-        );
-
-        try self.client.send(generate);
-        const result: R = try self.client.receive(self.stream_id, R, G.read);
-
-        if (self.is_final) {
-            try self.client.log("Draw: {any}\n", .{result});
-        }
-
-        return result;
-    }
-
-    pub fn assume(self: TestCase, condition: bool) !void {
-        if (!condition) {
-            return self.complete(.invalid);
-        }
-    }
-
-    fn complete(self: TestCase, status: Status) !void {
-        var origin: [256]u8 = undefined;
-        const mark_complete: Packet = try .encode(
-            self.client.arena,
-            .{ .stream_id = self.stream_id },
-            .{
-                .command = "mark_complete",
-                .status = switch (status) {
-                    .valid => "VALID",
-                    .invalid => "INVALID",
-                    .interesting => "INTERESTING",
-                },
-                .origin = switch (status) {
-                    .interesting => origin: {
-                        // Format origin, using error and source location.
-                        // {file}:{line}:{error} will be sent to hegel server.
-                        // error and error_origin are asserted to be present.
-                        break :origin try std.fmt.bufPrint(&origin, "{s}:{d}:{s}", .{
-                            self.error_origin.?.file,
-                            self.error_origin.?.line,
-                            @errorName(self.@"error".?),
-                        });
-                    },
-                    else => null,
-                },
-            },
-        );
-
-        try self.client.send(mark_complete);
-
-        // TODO(nickmonad): wait for mark_complete_reply?
-        // Currently, for some our a test cases, we're not getting a mark_complete_reply
-        // in a format documented in the protocol reference.
-        // Instead of { 'result': null }, we get { 'error': 'N', 'type': 'StopTest' }.
-        // Apparently, we can ignore these for now, but more investigation is needed!
-    }
-
-    pub fn expect(
-        self: *TestCase,
-        comptime src: std.builtin.SourceLocation,
-        ok: bool,
-    ) !void {
-        std.testing.expect(ok) catch |err| {
-            self.@"error" = err;
-            self.error_origin = src;
-
-            return err;
-        };
-    }
-
-    pub fn expectEqual(
-        self: *TestCase,
-        comptime src: std.builtin.SourceLocation,
-        expected: anytype,
-        actual: anytype,
-    ) !void {
-        std.testing.expectEqual(expected, actual) catch |err| {
-            self.@"error" = err;
-            self.error_origin = src;
-
-            return err;
-        };
-    }
-
-    pub fn expectEqualSlices(
-        self: *TestCase,
-        comptime src: std.builtin.SourceLocation,
-        comptime T: type,
-        expected: []const T,
-        actual: []const T,
-    ) !void {
-        std.testing.expectEqualSlices(T, expected, actual) catch |err| {
-            self.@"error" = err;
-            self.error_origin = src;
-
-            return err;
-        };
-    }
-};
-
-pub const TestDone = struct {
-    passed: bool,
-    test_cases: u32,
-    valid_test_cases: u32,
-    invalid_test_cases: u32,
-    interesting_test_cases: u32,
-    seed: []const u8,
-    failure_blobs: []const []const u8,
-
-    const Event = struct {
-        event: []const u8,
-        results: TestDone,
-    };
-};
-
 test {
     // NOTE(nickmonad)
     // As far as I can tell, `std.testing.refAllDecls(@This())` doesn't pick up on modules not marked as "pub".
@@ -390,4 +149,5 @@ test {
     _ = @import("client.zig");
     _ = @import("generators.zig");
     _ = @import("packet.zig");
+    _ = @import("process.zig");
 }
