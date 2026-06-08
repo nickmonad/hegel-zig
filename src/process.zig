@@ -149,7 +149,6 @@ pub fn run(
             .arena = arena,
             .reader = &recv.interface,
             .writer = &send.interface,
-            .client = client,
         };
 
         var test_error: ?anyerror = null;
@@ -169,7 +168,6 @@ pub fn run(
             }
         }
 
-        std.debug.print("child exit success\n", .{});
         exit(.success);
     }
 
@@ -203,7 +201,6 @@ pub fn run(
 
     if (posix.W.IFEXITED(exit_code)) {
         // Exit was clean, map exit code back to status.
-        std.debug.print("exit_code = {d}\n", .{posix.W.EXITSTATUS(exit_code)});
         const status: ExitStatus = @enumFromInt(posix.W.EXITSTATUS(exit_code));
         return switch (status) {
             .success => .valid,

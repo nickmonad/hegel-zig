@@ -198,8 +198,8 @@ pub const Client = struct {
 
     pub fn recv_raw(self: *Self, stream_id: u32) ![]const u8 {
         // Check if there's already a packet on the stream's queue.
-        const entry = try self.streams.getOrPutValue(stream_id, .{ .id = stream_id });
-        var stream: *Stream = entry.value_ptr;
+        const check = try self.streams.getOrPutValue(stream_id, .{ .id = stream_id });
+        var stream: *Stream = check.value_ptr;
 
         if (stream.queue.first) |node| {
             const ready: *QueueItem = @fieldParentPtr("node", node);
@@ -220,6 +220,10 @@ pub const Client = struct {
             if (packet.stream_id == stream_id) {
                 return packet.payload;
             }
+
+            // Save the packet to the packet's stream.
+            const save = try self.streams.getOrPutValue(packet.stream_id, .{ .id = packet.stream_id });
+            stream = save.value_ptr;
 
             // Queue the non-matching packet and wait for another.
             var item: *QueueItem = try self.arena.create(QueueItem);
