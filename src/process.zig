@@ -3,7 +3,6 @@ const assert = std.debug.assert;
 const posix = std.posix.system;
 const cbor = @import("cbor");
 const Client = @import("client.zig").Client;
-const TestStatus = @import("client.zig").TestStatus;
 
 /// Represents a given test case from the Hegel server.
 /// TODO: docs
@@ -34,11 +33,19 @@ pub const TestCase = struct {
     /// and is used for writing messages back to the parent process.
     writer: *std.Io.Writer,
 
-    /// Protocol level test statuses mapped from child process exit codes.
-    pub const Status = enum {
-        valid,
-        invalid,
-        interesting,
+    /// Possible errors returned during TestCase operations.
+    /// Test functions can inspect these but should ALWAYS return them immediately.
+    pub const Error = error{
+        /// Returned by assume().
+        TestInvalid,
+
+        /// Protocol level error. The server asked the client to stop the current test case.
+        /// These are cleanly passed over by the test runner and new test case will be started,
+        /// if available from the server.
+        TestStopped,
+
+        /// Protocol level error. The server returned an unexpected result type.
+        UnexpectedResult,
     };
 
     /// Request a value from the current test case. The given generator
@@ -67,15 +74,16 @@ pub const TestCase = struct {
 
         // Wait for response.
         const length = try self.reader.takeInt(u32, .native);
-        const buffer = try self.reader.readAlloc(self.allocator, length);
-        defer self.allocator.free(buffer);
+        const response = try self.reader.readAlloc(self.allocator, length);
+        defer self.allocator.free(response);
 
         // Decode response, storing result in arena (cleared at end of test)
         var result: struct { result: R } = undefined;
-        if (try cbor.match(buffer, cbor.extractAlloc(&result, self.arena.allocator()))) {
+        if (try cbor.match(response, cbor.extractAlloc(&result, self.arena.allocator()))) {
             return result.result;
         }
 
+        try checkError(response);
         return error.UnexpectedResult;
     }
 
@@ -84,18 +92,33 @@ pub const TestCase = struct {
             return error.TestInvalid;
         }
     }
+
+    fn checkError(payload: []const u8) !void {
+        var err: struct { @"error": []const u8, type: []const u8 } = undefined;
+        if (try cbor.match(payload, cbor.extract(&err))) {
+            if (std.mem.eql(u8, err.type, "StopTest")) {
+                return error.TestStopped;
+            }
+        }
+    }
 };
 
 /// Child process exit codes.
-const ExitStatus = enum(u2) {
+pub const ExitStatus = enum(u3) {
     /// Test passed.
     success = 0,
 
     /// Test reported invalid test data.
     invalid = 1,
 
+    /// Test asked to stop from Hegel server.
+    stopped = 2,
+
     /// Test failed some expected condition.
-    errored = 2,
+    errored = 3,
+
+    /// Test failed due to panic.
+    aborted = 4,
 };
 
 fn exit(status: ExitStatus) noreturn {
@@ -116,7 +139,7 @@ pub fn run(
     io: std.Io,
     client: *Client,
     on_stream_id: u32,
-) TestStatus {
+) ExitStatus {
     errdefer comptime unreachable;
 
     // Create a pair of pipes for communcation to and from the child process.
@@ -162,6 +185,7 @@ pub fn run(
         if (test_error) |err| {
             switch (err) {
                 error.TestInvalid => exit(.invalid),
+                error.TestStopped => exit(.stopped),
                 // TODO: how to report specific error origin back to parent?
                 // Do we write one last message?
                 else => exit(.errored),
@@ -201,16 +225,11 @@ pub fn run(
 
     if (posix.W.IFEXITED(exit_code)) {
         // Exit was clean, map exit code back to status.
-        const status: ExitStatus = @enumFromInt(posix.W.EXITSTATUS(exit_code));
-        return switch (status) {
-            .success => .valid,
-            .invalid => .invalid,
-            .errored => .interesting,
-        };
+        return @enumFromInt(posix.W.EXITSTATUS(exit_code));
     }
 
     // Exit was not clean, signal the test failed abnormally.
-    return .interesting;
+    return .aborted;
 }
 
 /// Relay messages from child to the Hegel server and back, via the given client.

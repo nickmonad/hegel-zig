@@ -7,7 +7,9 @@ const generators = @import("generators.zig");
 const process = @import("process.zig");
 
 const Client = @import("client.zig").Client;
+const ExitStatus = process.ExitStatus;
 const TestDone = @import("client.zig").TestDone;
+const TestStatus = @import("client.zig").TestStatus;
 const Packet = @import("packet.zig");
 
 // Re-exports.
@@ -45,9 +47,19 @@ pub fn Test(opts: TestOptions, comptime func: fn (*TestCase) anyerror!void) !voi
         switch (try run.event()) {
             .case => |case| {
                 var tc = case;
-                const status = process.run(func, io.io(), client, tc.stream_id);
 
-                try tc.complete(status);
+                const exit: ExitStatus = process.run(func, io.io(), client, tc.stream_id);
+                const status: TestStatus = switch (exit) {
+                    .success => .valid,
+                    .invalid, .stopped => .invalid,
+                    .errored, .aborted => .interesting,
+                };
+
+                if (exit != .stopped) {
+                    // Only send back complete if test was not stopped early.
+                    try tc.complete(status);
+                }
+
                 try client.streamClose(tc.stream_id);
             },
             .done => |done| {
@@ -73,8 +85,8 @@ pub fn Test(opts: TestOptions, comptime func: fn (*TestCase) anyerror!void) !voi
         var tc = try run.replay();
         try client.log("\nfailing test case!\n", .{});
 
-        const status = process.run(func, io.io(), client, tc.stream_id);
-        if (status != .interesting) {
+        const exit = process.run(func, io.io(), client, tc.stream_id);
+        if (exit == .success) {
             @panic("previously failing test is now passing");
         }
 

@@ -18,11 +18,6 @@ pub fn Int(comptime T: type, opts: IntOptions(T)) type {
         generated: T = undefined,
         opts: IntOptions(T) = opts,
 
-        // TODO: remove these Result structs
-        pub const Result = struct {
-            result: T,
-        };
-
         pub const Schema = struct {
             type: []const u8 = "integer",
             min_value: T,
@@ -34,17 +29,6 @@ pub fn Int(comptime T: type, opts: IntOptions(T)) type {
                 .min_value = self.opts.min,
                 .max_value = self.opts.max,
             };
-        }
-
-        // TODO: remove these read functions
-        pub fn read(packet: Packet, alloc: std.mem.Allocator, _: *Client) !?T {
-            var result: Result = undefined;
-            if (try cbor.match(packet.payload, cbor.extractAlloc(&result, alloc))) {
-                return result.result;
-            }
-
-            try checkError(packet);
-            return null;
         }
     };
 }
@@ -64,10 +48,6 @@ pub fn List(comptime G: type, opts: ListOptions) type {
         generated: []const T = undefined,
         opts: ListOptions = opts,
 
-        pub const Result = struct {
-            result: []const T,
-        };
-
         pub const Schema = struct {
             type: []const u8 = "list",
             elements: G.Schema,
@@ -84,24 +64,5 @@ pub fn List(comptime G: type, opts: ListOptions) type {
                 .unique = self.opts.unique,
             };
         }
-
-        pub fn read(packet: Packet, alloc: std.mem.Allocator, _: *Client) !?([]const T) {
-            var result: Result = undefined;
-            if (try cbor.match(packet.payload, cbor.extractAlloc(&result, alloc))) {
-                return result.result;
-            }
-
-            try checkError(packet);
-            return null;
-        }
     };
-}
-
-fn checkError(packet: Packet) !void {
-    var err: struct { @"error": []const u8, type: []const u8 } = undefined;
-    if (try cbor.match(packet.payload, cbor.extract(&err))) {
-        if (std.mem.eql(u8, err.type, "StopTest")) {
-            return error.StopTest;
-        }
-    }
 }
