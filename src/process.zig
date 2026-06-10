@@ -225,9 +225,8 @@ fn relay(client: *Client, on_stream_id: u32, reader: *std.Io.Reader, writer: *st
         const payload = try reader.readAlloc(fba.allocator(), length);
 
         // Relay payload back to server through the client.
-        // TODO change this API to just send() and recv(), once we prove end-to-end
-        try client.send_raw(on_stream_id, payload);
-        const reply = try client.recv_raw(on_stream_id);
+        try client.send(on_stream_id, payload, .{});
+        const reply = try client.recv(on_stream_id);
 
         // Send server response back to child process.
         _ = try writer.writeInt(u32, @intCast(reply.len), .native);

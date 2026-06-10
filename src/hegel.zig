@@ -39,7 +39,7 @@ pub fn Test(opts: TestOptions, comptime func: fn (*TestCase) anyerror!void) !voi
     });
 
     var results: ?TestDone = null;
-    const run = try client.testRun(.{ .test_cases = opts.test_cases, .seed = opts.seed });
+    var run = try client.testRun(.{ .test_cases = opts.test_cases, .seed = opts.seed });
 
     while (true) {
         switch (try run.event()) {
