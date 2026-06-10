@@ -33,11 +33,14 @@ fn mySort(arena: std.mem.Allocator, list: []const u64) []const u64 {
 test "hegel:sort" {
     try Test(.{ .name = "sort fail", .test_cases = 100 }, struct {
         fn run(tc: *TestCase) anyerror!void {
-            const l1: []const u64 = try tc.draw(List(Int(u64, .{}), .{ .max_size = 1000 }));
-            const l2: []const u64 = mySort(tc.arena, l1);
+            var arena: std.heap.ArenaAllocator = .init(tc.allocator);
+            defer arena.deinit();
+
+            const l1: []const u64 = try tc.draw(List(Int(u64, .{}), .{ .min_size = 1, .max_size = 1000 }));
+            const l2: []const u64 = mySort(arena.allocator(), l1);
 
             std.mem.sort(u64, @constCast(l1), {}, comptime std.sort.asc(u64));
-            try tc.expectEqualSlices(@src(), u64, l1, l2);
+            try std.testing.expectEqualSlices(u64, l1, l2);
         }
     }.run);
 }

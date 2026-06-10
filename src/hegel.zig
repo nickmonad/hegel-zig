@@ -64,8 +64,6 @@ pub fn Test(opts: TestOptions, comptime func: fn (*TestCase) anyerror!void) !voi
             },
             .done => |done| {
                 results = done;
-                try client.streamClose(run.stream_id);
-
                 break;
             },
         }
@@ -96,7 +94,9 @@ pub fn Test(opts: TestOptions, comptime func: fn (*TestCase) anyerror!void) !voi
         try client.streamClose(tc.stream_id);
     }
 
+    try client.streamClose(run.stream_id);
     try client.log("--- end test run ---\n", .{});
+
     if (err) |e| return e;
 }
 
